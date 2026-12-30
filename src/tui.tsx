@@ -1,0 +1,375 @@
+import { Plugin } from "@opencode/plugin/tui"
+import { createMemo, createSignal, For, Show } from "solid-js"
+import { DEFAULT_MINUTES, FIELDS, get, resolve, set, type Field, type Limits, type Options } from "./limits"
+
+type SessionState = {
+  /** Per-session overrides, set only from the session menu. */
+  limits?: Limits
+  /** Warn thresholds already shown, by value, so raising a limit re-arms its warning. */
+  acked?: Partial<Record<"total.warn" | "rate.warn", number>>
+}
+
+type Step = { time: number; cost: number }
+
+const LABELS: Record<Field, string> = {
+  "total.warn": "Total warn",
+  "total.stop": "Total stop",
+  "rate.warn": "Rate warn",
+  "rate.stop": "Rate stop",
+  "rate.minutes": "Rate window (minutes)",
+  "context.warn": "Context warn (%)",
+  "context.error": "Context error (%)",
+}
+
+const money = (value: number) => `$${value.toFixed(2)}`
+// Matches the TUI's Locale.number so counts read the same as the built-in footer.
+const tokens = (value: number) =>
+  value >= 999_950 ? `${(value / 1_000_000).toFixed(1)}M` : value >= 1000 ? `${(value / 1000).toFixed(1)}K` : `${value}`
+
+export default Plugin.define({
+  id: "cost-limits",
+  setup(context) {
+    const options = context.options as Options
+    const theme = context.theme
+    const [sessions, updateSessions] = context.storage.store<Record<string, SessionState>>("sessions", { initial: {} })
+    // Step costs for the rate window. In memory only, so the rate restarts with the TUI.
+    const [steps, updateSteps] = context.storage.memory<Record<string, Step[]>>("steps", { initial: {} })
+    // Ticks so the rate decays on screen while nothing is running.
+    const [now, setNow] = createSignal(Date.now())
+    const timer = setInterval(() => setNow(Date.now()), 30_000)
+    const stopping = new Map<string, number>()
+    let menuOpen = false
+
+    const root = (sessionID: string) => context.data.session.root(sessionID)
+
+    // Models used in the session plus the prompt's current model when this session is on screen.
+    function models(sessionID: string) {
+      const keys = new Set<string>()
+      for (const id of context.data.session.family(sessionID)) {
+        for (const message of context.data.session.message.list(id)) {
+          if (message.type === "assistant") keys.add(`${message.model.providerID}/${message.model.id}`)
+        }
+      }
+      const route = context.ui.router.current()
+      const current = context.ui.model.current()
+      if (current && route.type === "session" && root(route.sessionID) === sessionID)
+        keys.add(`${current.providerID}/${current.modelID}`)
+      return [...keys]
+    }
+
+    const limits = (sessionID: string) => resolve(options, models(sessionID), sessions[sessionID]?.limits)
+    const minutes = (sessionID: string) => limits(sessionID)["rate.minutes"]?.value ?? DEFAULT_MINUTES
+
+    function rate(sessionID: string, at = Date.now()) {
+      const since = at - minutes(sessionID) * 60_000
+      return (steps[sessionID] ?? []).filter((step) => step.time >= since).reduce((sum, step) => sum + step.cost, 0)
+    }
+
+    // Same measure as the built-in sidebar: the last assistant message's tokens against the model's context limit.
+    function contextUsage(sessionID: string) {
+      const messages = context.data.session.message.list(sessionID)
+      const last = [...messages].reverse().find((message) => message.type === "assistant" && message.tokens)
+      if (!last || last.type !== "assistant" || !last.tokens) return
+      const t = last.tokens
+      const total = t.input + t.output + t.reasoning + t.cache.read + t.cache.write
+      if (total <= 0) return
+      const location = context.data.session.get(sessionID)?.location
+      const model = context.data.location.model
+        .list(location)
+        ?.find((item) => item.providerID === last.model.providerID && item.id === last.model.id)
+      const limit = model?.limit.context
+      return { total, percent: limit ? Math.round((total / limit) * 100) : undefined }
+    }
+
+    async function interrupt(sessionID: string, reason: string) {
+      // A run can start several steps before the interrupt lands; act once.
+      const last = stopping.get(sessionID)
+      if (last && Date.now() - last < 5_000) return
+      stopping.set(sessionID, Date.now())
+      await context.client.session.interrupt({ sessionID }).catch((error: unknown) => {
+        context.ui.toast.show({ message: `Cost limit: interrupt failed: ${String(error)}`, variant: "error" })
+      })
+      showStop(sessionID, reason)
+    }
+
+    /** Why the session is over a stop limit, or undefined when it may run. */
+    function stopReason(sessionID: string, at = Date.now()) {
+      const resolved = limits(sessionID)
+      const spent = context.data.session.cost(sessionID)
+      const recent = rate(sessionID, at)
+      const totalStop = resolved["total.stop"]?.value
+      if (totalStop !== undefined && spent >= totalStop)
+        return `Stopped: ${money(spent)} spent, limit ${money(totalStop)}`
+      const rateStop = resolved["rate.stop"]?.value
+      if (rateStop !== undefined && recent >= rateStop)
+        return `Stopped: ${money(recent)} in ${minutes(sessionID)}m, limit ${money(rateStop)}`
+    }
+
+    function check(sessionID: string, phase: "started" | "ended") {
+      const resolved = limits(sessionID)
+      const spent = context.data.session.cost(sessionID)
+      const recent = rate(sessionID)
+      const window = minutes(sessionID)
+
+      const reason = stopReason(sessionID)
+      if (reason) return interrupt(sessionID, reason)
+
+      // Warnings only after a step, when the cost has changed.
+      if (phase !== "ended") return
+      const acked = sessions[sessionID]?.acked ?? {}
+      const totalWarn = resolved["total.warn"]?.value
+      if (totalWarn !== undefined && spent >= totalWarn && acked["total.warn"] !== totalWarn)
+        return warn(sessionID, "total.warn", totalWarn, `Warning: ${money(spent)} spent, warn at ${money(totalWarn)}`)
+      const rateWarn = resolved["rate.warn"]?.value
+      if (rateWarn !== undefined && recent >= rateWarn && acked["rate.warn"] !== rateWarn)
+        return warn(sessionID, "rate.warn", rateWarn, `Warning: ${money(recent)} in ${window}m, warn at ${money(rateWarn)}`)
+    }
+
+    function warn(sessionID: string, field: "total.warn" | "rate.warn", value: number, reason: string) {
+      // The toast counts as acknowledging this threshold; warnings do not open the menu.
+      void updateSessions((draft) => {
+        const state = (draft[sessionID] ??= {})
+        state.acked = { ...state.acked, [field]: value }
+      })
+      context.ui.toast.show({ message: reason, variant: "warning" })
+    }
+
+    // The menu shows the stop reason itself. Fall back to a toast only when another menu is already open.
+    function showStop(sessionID: string, reason: string) {
+      if (menuOpen) context.ui.toast.show({ message: reason, variant: "error" })
+      else void menu(sessionID)
+    }
+
+    function parse(input: string): number | undefined | "invalid" {
+      const text = input.trim().replace(/^\$/, "")
+      if (text === "") return undefined
+      const value = Number(text)
+      return Number.isFinite(value) && value >= 0 ? value : "invalid"
+    }
+
+    async function menu(sessionID: string) {
+      if (menuOpen) return
+      menuOpen = true
+      try {
+        while (true) {
+          const resolved = limits(sessionID)
+          const window = minutes(sessionID)
+          const title = context.data.session.get(sessionID)?.title
+          let reopen = false
+          const picked = await context.ui.dialog.select<Field | "info">({
+            // Recomputed on each view, so the reason clears once a limit is raised.
+            title: stopReason(sessionID)
+              ? `${stopReason(sessionID)}. Raise the limit to continue.`
+              : `Cost limits${title ? `: ${title}` : ""}`,
+            options: [
+              {
+                title: `Spent ${money(context.data.session.cost(sessionID))} · ${money(rate(sessionID))} in last ${window}m`,
+                value: "info",
+                disabled: true,
+              },
+              ...FIELDS.map((field) => {
+                const entry = resolved[field]
+                const value =
+                  entry === undefined
+                    ? "none"
+                    : field === "rate.minutes"
+                      ? `${entry.value}`
+                      : field.startsWith("context.")
+                        ? `${entry.value}%`
+                        : money(entry.value)
+                return { title: `${LABELS[field]}: ${value}`, value: field, footer: entry?.source ?? "" }
+              }),
+            ],
+            actions: [
+              {
+                bind: "ctrl+r",
+                title: "reset session",
+                selection: "none",
+                onTrigger: () => {
+                  reopen = true
+                  void updateSessions((draft) => {
+                    if (draft[sessionID]) draft[sessionID].limits = undefined
+                  })
+                  context.ui.dialog.clear()
+                },
+              },
+            ],
+          })
+          if (reopen) continue
+          if (picked === undefined || picked === "info") return
+          const current = get(sessions[sessionID]?.limits, picked)
+          const input = await context.ui.dialog.prompt({
+            title: LABELS[picked],
+            description: "Session override. Leave blank to use the default.",
+            value: current === undefined ? "" : `${current}`,
+          })
+          if (input === undefined) continue
+          const value = parse(input)
+          if (value === "invalid") {
+            context.ui.toast.show({ message: `Not a number: ${input}`, variant: "error" })
+            continue
+          }
+          await updateSessions((draft) => {
+            const state = (draft[sessionID] ??= {})
+            state.limits = set(state.limits ?? {}, picked, value)
+          })
+        }
+      } finally {
+        menuOpen = false
+      }
+    }
+
+    // Execution starts before its first step, so a prompt sent from elsewhere is stopped before any model request.
+    const offExecution = context.data.on("session.execution.started", (event) => {
+      void check(root(event.data.sessionID), "started")
+    })
+    const offStarted = context.data.on("session.step.started", (event) => {
+      void check(root(event.data.sessionID), "started")
+    })
+    const offEnded = context.data.on("session.step.ended", (event) => {
+      const sessionID = root(event.data.sessionID)
+      const time = Date.now()
+      updateSteps((draft) => {
+        const window = minutes(sessionID) * 60_000
+        draft[sessionID] = [...(draft[sessionID] ?? []).filter((step) => step.time >= time - window), {
+          time,
+          cost: event.data.cost,
+        }]
+      })
+      void check(sessionID, "ended")
+    })
+
+    type Level = "warning" | "error" | undefined
+    const level = (value: number | undefined, warn: number | undefined, error: number | undefined): Level =>
+      value === undefined
+        ? undefined
+        : error !== undefined && value >= error
+          ? "error"
+          : warn !== undefined && value >= warn
+            ? "warning"
+            : undefined
+    // Warn reads as yellow text; error inverts to a red background so it is hard to miss.
+    const styleOf = (value: Level) =>
+      value === "error"
+        ? { fg: theme.background.base, bg: theme.text.feedback.error.base }
+        : { fg: value === "warning" ? theme.text.feedback.warning.base : theme.text.muted }
+    type Section = { text: string; level: Level }
+
+    function Status(props: { sessionID: string }) {
+      const sessionID = createMemo(() => root(props.sessionID))
+      // Each section shows only when it has at least one threshold configured.
+      const sections = createMemo(() => {
+        const id = sessionID()
+        const resolved = limits(id)
+        const result: Section[] = []
+        const totalWarn = resolved["total.warn"]?.value
+        const totalStop = resolved["total.stop"]?.value
+        if (totalWarn !== undefined || totalStop !== undefined) {
+          const spent = context.data.session.cost(id)
+          result.push({
+            text: `${money(spent)} / ${money((totalStop ?? totalWarn)!)}`,
+            level: level(spent, totalWarn, totalStop),
+          })
+        }
+        const rateWarn = resolved["rate.warn"]?.value
+        const rateStop = resolved["rate.stop"]?.value
+        if (rateWarn !== undefined || rateStop !== undefined) {
+          const recent = rate(id, now())
+          result.push({
+            text: `${money(recent)}/${minutes(id)}m / ${money((rateStop ?? rateWarn)!)}`,
+            level: level(recent, rateWarn, rateStop),
+          })
+        }
+        // Context thresholds are display only; nothing stops on them.
+        const contextWarn = resolved["context.warn"]?.value
+        const contextError = resolved["context.error"]?.value
+        if (contextWarn !== undefined || contextError !== undefined) {
+          const usage = contextUsage(props.sessionID)
+          if (usage)
+            result.push({
+              text: `ctx ${tokens(usage.total)}${usage.percent === undefined ? "" : ` (${usage.percent}%)`}`,
+              level: level(usage.percent, contextWarn, contextError),
+            })
+        }
+        return result
+      })
+      return (
+        <Show when={sections().length > 0}>
+          <box flexShrink={0} flexDirection="row" paddingLeft={1}>
+            <text fg={theme.text.muted} wrapMode="none">
+              <For each={sections()}>
+                {(section, index) => (
+                  <>
+                    {index() > 0 ? " · " : ""}
+                    <span style={styleOf(section.level)}>{section.text}</span>
+                  </>
+                )}
+              </For>
+            </text>
+          </box>
+        </Show>
+      )
+    }
+
+    const offSlot = context.ui.slot({
+      append: "session.composer.top",
+      render: ({ sessionID }) => <Status sessionID={sessionID} />,
+    })
+
+    const viewed = () => {
+      const route = context.ui.router.current()
+      return route.type === "session" ? root(route.sessionID) : undefined
+    }
+
+    // Blocks Enter while the viewed session is over a stop limit, so the prompt is never sent.
+    // Disabled below the limit, leaving Enter to the prompt. Dialogs handle their own Enter.
+    context.keymap.layer(() => ({
+      mode: "base",
+      priority: 10,
+      commands: [
+        {
+          id: "cost-limits.guard-submit",
+          title: "Cost limit: block submit",
+          bind: "return",
+          enabled: () => {
+            const id = viewed()
+            return id !== undefined && stopReason(id, now()) !== undefined
+          },
+          run: () => {
+            const id = viewed()
+            const reason = id && stopReason(id)
+            if (!id || !reason) return false
+            showStop(id, reason)
+          },
+        },
+      ],
+    }))
+
+    context.keymap.layer(() => ({
+      mode: "global",
+      commands: [
+        {
+          id: "cost-limits.menu",
+          title: "Session cost limits",
+          group: "Plugins",
+          bind: false,
+          palette: true,
+          slash: { name: "cost" },
+          enabled: () => context.ui.router.current().type === "session",
+          run: () => {
+            const route = context.ui.router.current()
+            if (route.type === "session") void menu(root(route.sessionID))
+          },
+        },
+      ],
+    }))
+
+    return () => {
+      clearInterval(timer)
+      offExecution()
+      offStarted()
+      offEnded()
+      offSlot()
+    }
+  },
+})

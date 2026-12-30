@@ -1,0 +1,15 @@
+{
+  "name": "opencode-cost-limits",
+  "version": "0.1.0",
+  "description": "Per-session cost warnings and hard stops for the OpenCode TUI.",
+  "license": "MIT",
+  "type": "module",
+  "exports": {
+    "./tui": "./src/tui.tsx"
+  },
+  "peerDependencies": {
+    "@opentui/core": ">=0.8.0",
+    "@opentui/solid": ">=0.8.0",
+    "solid-js": ">=1.9.0"
+  }
+}
