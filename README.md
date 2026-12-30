@@ -4,6 +4,8 @@
 
 A TUI plugin for OpenCode that warns about and stops sessions based on cost and context usage. Limits are set globally and per model in `cli.json` and can be overridden for individual sessions from a menu.
 
+![Cost status line above the prompt](docs/status-line.png)
+
 ## Installation
 
 ### From GitHub
@@ -78,9 +80,14 @@ Each field resolves independently:
 ## Behavior
 
 - **Status line.** A line above the composer shows each configured metric. A metric past its warn threshold is drawn in the theme's warning color; a metric past its stop or error threshold is drawn on the theme's error color.
+
 - **Warn.** Crossing a warn threshold shows a toast once per threshold value. Raising the threshold re-arms the warning.
 - **Stop.** Crossing a stop threshold interrupts the session and opens the `/cost` menu. While a session remains over a stop threshold, pressing Enter in the prompt opens the menu instead of sending. Slash commands and shell input are still accepted.
 - **Menu.** `/cost` lists current spend and every field with its value and source. Enter edits a session value, a blank entry removes it, and `ctrl+r` clears all session values.
+
+  ![Menu with a stop message](docs/menu-stop.png)
+
+  ![Menu with session values](docs/menu-session-values.png)
 
 ## Limitations
 
