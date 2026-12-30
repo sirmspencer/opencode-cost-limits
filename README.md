@@ -1,6 +1,6 @@
 # opencode-cost-limits
 
-*README generated with LLM assistance*
+*generated with LLM assistance*
 
 A TUI plugin for OpenCode that warns about and stops sessions based on cost and context usage. Limits are set globally and per model in `cli.json` and can be overridden for individual sessions from a menu.
 
