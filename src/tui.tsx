@@ -147,60 +147,139 @@ export default Plugin.define({
       return Number.isFinite(value) && value >= 0 ? value : "invalid"
     }
 
+    const display = (field: Field, value: number | undefined) =>
+      value === undefined
+        ? "none"
+        : field === "rate.minutes"
+          ? `${value}m`
+          : field.startsWith("context.")
+            ? `${value}%`
+            : money(value)
+
+    const clearSession = (sessionID: string) =>
+      updateSessions((draft) => {
+        if (draft[sessionID]) draft[sessionID].limits = undefined
+      })
+
+    function LimitsDialog(props: { sessionID: string; onEdit: (field: Field) => void }) {
+      const [index, setIndex] = createSignal(0)
+      // Reactive, so values and the stop message update in place, e.g. after clearing session values.
+      const resolved = createMemo(() => limits(props.sessionID))
+      const stop = createMemo(() => stopReason(props.sessionID, now()))
+      const title = () => context.data.session.get(props.sessionID)?.title
+      const move = (delta: number) => setIndex((index() + delta + FIELDS.length) % FIELDS.length)
+
+      // Removed with the dialog. The dialog host owns Escape.
+      context.keymap.layer(() => ({
+        mode: "modal",
+        commands: [
+          { bind: "up,k", title: "Previous limit", group: "Cost limits", run: () => move(-1) },
+          { bind: "down,j", title: "Next limit", group: "Cost limits", run: () => move(1) },
+          { bind: "return", title: "Edit limit", group: "Cost limits", run: () => props.onEdit(FIELDS[index()]) },
+          {
+            bind: "ctrl+r",
+            title: "Clear session values",
+            group: "Cost limits",
+            run: () => void clearSession(props.sessionID),
+          },
+        ],
+      }))
+
+      return (
+        <box flexDirection="column" paddingLeft={2} paddingRight={2} paddingTop={1} paddingBottom={1}>
+          <box flexDirection="row">
+            <text fg={theme.text.base}>
+              <b>Cost limits</b>
+            </text>
+            <box flexGrow={1} />
+            {/* Clickable like the built-in dialog header. */}
+            <text fg={theme.text.muted} flexShrink={0} onMouseUp={() => context.ui.dialog.clear()}>
+              esc
+            </text>
+          </box>
+          <Show when={title()}>
+            <text fg={theme.text.muted} wrapMode="none">
+              {title()}
+            </text>
+          </Show>
+          <Show when={stop()}>
+            {/* Same treatment as an error toast: a colored bar beside the message. */}
+            <box marginTop={1} paddingLeft={1} border={["left"]} borderColor={theme.text.feedback.error.base}>
+              <text fg={theme.text.base} wrapMode="word">
+                {stop()}. Raise a limit to continue.
+              </text>
+            </box>
+          </Show>
+          <text marginTop={1} fg={theme.text.muted} wrapMode="none">
+            Spent {money(context.data.session.cost(props.sessionID))} · {money(rate(props.sessionID, now()))} in last{" "}
+            {minutes(props.sessionID)}m
+          </text>
+          <box marginTop={1} flexDirection="column">
+            <For each={FIELDS}>
+              {(field, i) => {
+                const entry = () => resolved()[field]
+                const selected = () => i() === index()
+                return (
+                  <box
+                    flexDirection="row"
+                    paddingLeft={1}
+                    paddingRight={1}
+                    backgroundColor={selected() ? theme.background.selection : undefined}
+                    onMouseDown={() => {
+                      setIndex(i())
+                      props.onEdit(field)
+                    }}
+                  >
+                    <text fg={theme.text.base} flexGrow={1} wrapMode="none">
+                      {LABELS[field]}
+                    </text>
+                    <text fg={entry()?.source === "session" ? theme.text.base : theme.text.muted} wrapMode="none">
+                      {display(field, entry()?.value)}
+                    </text>
+                    <text fg={theme.text.muted} width={10} wrapMode="none">
+                      {" "}
+                      {entry()?.source ?? ""}
+                    </text>
+                  </box>
+                )
+              }}
+            </For>
+          </box>
+          <text marginTop={1} fg={theme.text.muted} wrapMode="none">
+            ↑↓ select · enter edit · ctrl+r clear session values
+          </text>
+        </box>
+      )
+    }
+
+    /** Shows the limits dialog until it closes or a field is picked for editing. */
+    function showLimits(sessionID: string) {
+      return new Promise<Field | undefined>((resolve) => {
+        let settled = false
+        const done = (value: Field | undefined) => {
+          if (settled) return
+          settled = true
+          resolve(value)
+        }
+        context.ui.dialog.show(
+          () => <LimitsDialog sessionID={sessionID} onEdit={done} />,
+          () => done(undefined),
+        )
+      })
+    }
+
     async function menu(sessionID: string) {
       if (menuOpen) return
       menuOpen = true
       try {
         while (true) {
-          const resolved = limits(sessionID)
-          const window = minutes(sessionID)
-          const title = context.data.session.get(sessionID)?.title
-          let reopen = false
-          const picked = await context.ui.dialog.select<Field | "info">({
-            // Recomputed on each view, so the reason clears once a limit is raised.
-            title: stopReason(sessionID)
-              ? `${stopReason(sessionID)}. Raise the limit to continue.`
-              : `Cost limits${title ? `: ${title}` : ""}`,
-            options: [
-              {
-                title: `Spent ${money(context.data.session.cost(sessionID))} · ${money(rate(sessionID))} in last ${window}m`,
-                value: "info",
-                disabled: true,
-              },
-              ...FIELDS.map((field) => {
-                const entry = resolved[field]
-                const value =
-                  entry === undefined
-                    ? "none"
-                    : field === "rate.minutes"
-                      ? `${entry.value}`
-                      : field.startsWith("context.")
-                        ? `${entry.value}%`
-                        : money(entry.value)
-                return { title: `${LABELS[field]}: ${value}`, value: field, footer: entry?.source ?? "" }
-              }),
-            ],
-            actions: [
-              {
-                bind: "ctrl+r",
-                title: "reset session",
-                selection: "none",
-                onTrigger: () => {
-                  reopen = true
-                  void updateSessions((draft) => {
-                    if (draft[sessionID]) draft[sessionID].limits = undefined
-                  })
-                  context.ui.dialog.clear()
-                },
-              },
-            ],
-          })
-          if (reopen) continue
-          if (picked === undefined || picked === "info") return
+          const picked = await showLimits(sessionID)
+          if (picked === undefined) return
           const current = get(sessions[sessionID]?.limits, picked)
+          // Showing the prompt replaces the limits dialog; the loop reopens it afterwards.
           const input = await context.ui.dialog.prompt({
             title: LABELS[picked],
-            description: "Session override. Leave blank to use the default.",
+            description: "Session value. Leave blank to use the default.",
             value: current === undefined ? "" : `${current}`,
           })
           if (input === undefined) continue
@@ -339,6 +418,10 @@ export default Plugin.define({
             const id = viewed()
             const reason = id && stopReason(id)
             if (!id || !reason) return false
+            // Commands and shell input cost nothing, so let them through. The plugin API has no prompt text, so
+            // this reads the focused textarea the same way the built-in prompt does.
+            const text = (context.renderer.currentFocusedRenderable as { plainText?: string } | null)?.plainText
+            if (text !== undefined && /^\s*[\/!]/.test(text)) return false
             showStop(id, reason)
           },
         },
