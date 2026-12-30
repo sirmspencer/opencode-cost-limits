@@ -45,7 +45,7 @@ OpenCode watches local plugins and reloads them when their files change.
 
 ## Configuration
 
-All settings live in the plugin's `options` object. Every value is optional; a metric with no thresholds is neither displayed nor enforced.
+All settings live in the plugin's `options` object. Every value is optional. The status line shows only metrics that have at least one threshold; a metric with no thresholds is neither displayed nor enforced. A threshold of `0` means no limit: the metric is displayed but never warns or stops. For example, `"total": { "warn": 0 }` shows session cost without enforcing a limit.
 
 ```json
 {

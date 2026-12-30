@@ -58,7 +58,15 @@ export default Plugin.define({
     }
 
     const limits = (sessionID: string) => resolve(options, models(sessionID), sessions[sessionID]?.limits)
-    const minutes = (sessionID: string) => limits(sessionID)["rate.minutes"]?.value ?? DEFAULT_MINUTES
+    const minutes = (sessionID: string) => {
+      const value = limits(sessionID)["rate.minutes"]?.value
+      return value !== undefined && value > 0 ? value : DEFAULT_MINUTES
+    }
+    /** A threshold of 0 means "no limit": the metric still shows in the status line but never warns or stops. */
+    const active = (resolved: ReturnType<typeof limits>, field: Field) => {
+      const value = resolved[field]?.value
+      return value !== undefined && value > 0 ? value : undefined
+    }
 
     function rate(sessionID: string, at = Date.now()) {
       const since = at - minutes(sessionID) * 60_000
@@ -97,10 +105,10 @@ export default Plugin.define({
       const resolved = limits(sessionID)
       const spent = context.data.session.cost(sessionID)
       const recent = rate(sessionID, at)
-      const totalStop = resolved["total.stop"]?.value
+      const totalStop = active(resolved, "total.stop")
       if (totalStop !== undefined && spent >= totalStop)
         return `Stopped: ${money(spent)} spent, limit ${money(totalStop)}`
-      const rateStop = resolved["rate.stop"]?.value
+      const rateStop = active(resolved, "rate.stop")
       if (rateStop !== undefined && recent >= rateStop)
         return `Stopped: ${money(recent)} in ${minutes(sessionID)}m, limit ${money(rateStop)}`
     }
@@ -117,10 +125,10 @@ export default Plugin.define({
       // Warnings only after a step, when the cost has changed.
       if (phase !== "ended") return
       const acked = sessions[sessionID]?.acked ?? {}
-      const totalWarn = resolved["total.warn"]?.value
+      const totalWarn = active(resolved, "total.warn")
       if (totalWarn !== undefined && spent >= totalWarn && acked["total.warn"] !== totalWarn)
         return warn(sessionID, "total.warn", totalWarn, `Warning: ${money(spent)} spent, warn at ${money(totalWarn)}`)
-      const rateWarn = resolved["rate.warn"]?.value
+      const rateWarn = active(resolved, "rate.warn")
       if (rateWarn !== undefined && recent >= rateWarn && acked["rate.warn"] !== rateWarn)
         return warn(sessionID, "rate.warn", rateWarn, `Warning: ${money(recent)} in ${window}m, warn at ${money(rateWarn)}`)
     }
@@ -150,7 +158,9 @@ export default Plugin.define({
     const display = (field: Field, value: number | undefined) =>
       value === undefined
         ? "none"
-        : field === "rate.minutes"
+        : value === 0 && field !== "rate.minutes"
+          ? "no limit"
+          : field === "rate.minutes"
           ? `${value}m`
           : field.startsWith("context.")
             ? `${value}%`
@@ -336,33 +346,36 @@ export default Plugin.define({
 
     function Status(props: { sessionID: string }) {
       const sessionID = createMemo(() => root(props.sessionID))
-      // Each section shows only when it has at least one threshold configured.
+      // Each section shows when at least one of its thresholds is set, including 0 for "show without a limit".
       const sections = createMemo(() => {
         const id = sessionID()
         const resolved = limits(id)
+        const configured = (...fields: Field[]) => fields.some((field) => resolved[field] !== undefined)
         const result: Section[] = []
-        const totalWarn = resolved["total.warn"]?.value
-        const totalStop = resolved["total.stop"]?.value
-        if (totalWarn !== undefined || totalStop !== undefined) {
+        if (configured("total.warn", "total.stop")) {
+          const totalWarn = active(resolved, "total.warn")
+          const totalStop = active(resolved, "total.stop")
+          const limit = totalStop ?? totalWarn
           const spent = context.data.session.cost(id)
           result.push({
-            text: `${money(spent)} / ${money((totalStop ?? totalWarn)!)}`,
+            text: limit === undefined ? money(spent) : `${money(spent)} / ${money(limit)}`,
             level: level(spent, totalWarn, totalStop),
           })
         }
-        const rateWarn = resolved["rate.warn"]?.value
-        const rateStop = resolved["rate.stop"]?.value
-        if (rateWarn !== undefined || rateStop !== undefined) {
+        if (configured("rate.warn", "rate.stop")) {
+          const rateWarn = active(resolved, "rate.warn")
+          const rateStop = active(resolved, "rate.stop")
+          const limit = rateStop ?? rateWarn
           const recent = rate(id, now())
           result.push({
-            text: `${money(recent)}/${minutes(id)}m / ${money((rateStop ?? rateWarn)!)}`,
+            text: `${money(recent)}/${minutes(id)}m${limit === undefined ? "" : ` / ${money(limit)}`}`,
             level: level(recent, rateWarn, rateStop),
           })
         }
         // Context thresholds are display only; nothing stops on them.
-        const contextWarn = resolved["context.warn"]?.value
-        const contextError = resolved["context.error"]?.value
-        if (contextWarn !== undefined || contextError !== undefined) {
+        const contextWarn = active(resolved, "context.warn")
+        const contextError = active(resolved, "context.error")
+        if (configured("context.warn", "context.error")) {
           const usage = contextUsage(props.sessionID)
           if (usage)
             result.push({
