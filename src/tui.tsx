@@ -22,6 +22,39 @@ const LABELS: Record<Field, string> = {
 }
 
 const money = (value: number) => `$${value.toFixed(2)}`
+
+// Describes the cli.json options to opencode-config, which shows them as a form. Nothing else reads it.
+const HINTS: Record<Field, { label: string; description: string; min: number; max?: number; default?: number }> = {
+  "total.warn": { label: "Total warn ($)", description: "Warn once a session costs this much. 0 shows the cost without a limit", min: 0 },
+  "total.stop": { label: "Total stop ($)", description: "Interrupt the session at this cost", min: 0 },
+  "rate.warn": { label: "Rate warn ($)", description: "Warn when the cost within the rate window reaches this", min: 0 },
+  "rate.stop": { label: "Rate stop ($)", description: "Interrupt when the cost within the rate window reaches this", min: 0 },
+  "rate.minutes": { label: "Rate window (minutes)", description: "Length of the rate window", min: 1, default: DEFAULT_MINUTES },
+  "context.warn": { label: "Context warn (%)", description: "Color the context yellow at this share of the window", min: 0, max: 100 },
+  "context.error": { label: "Context error (%)", description: "Color the context red at this share of the window", min: 0, max: 100 },
+}
+const limitFields = (prefix: string) =>
+  FIELDS.map((field) => {
+    const label = HINTS[field].label
+    return { key: field.split("."), type: "number" as const, ...HINTS[field], label: prefix ? `${prefix}${label.charAt(0).toLowerCase()}${label.slice(1)}` : label }
+  })
+const DESCRIPTOR = {
+  version: 1,
+  title: "Cost limits",
+  description: "Default limits for every session, and limits per model pattern. Session values are set with /cost.",
+  options: [
+    ...limitFields("Default ").map((field) => ({ ...field, key: ["default", ...field.key] })),
+    {
+      key: ["models"],
+      type: "record" as const,
+      label: "Per model",
+      keyType: "model" as const,
+      keyLabel: "Model pattern such as anthropic/*. When a session uses several models, the highest limit applies.",
+      fields: limitFields(""),
+    },
+  ],
+}
+const REGISTRY = Symbol.for("opencode-config.plugins")
 // Matches the TUI's Locale.number so counts read the same as the built-in footer.
 const tokens = (value: number) =>
   value >= 999_950 ? `${(value / 1_000_000).toFixed(1)}M` : value >= 1000 ? `${(value / 1000).toFixed(1)}K` : `${value}`
@@ -30,6 +63,8 @@ export default Plugin.define({
   id: "cost-limits",
   setup(context) {
     const options = context.options as Options
+    const registry = ((globalThis as Record<symbol, unknown>)[REGISTRY] ??= new Map()) as Map<string, unknown>
+    registry.set(import.meta.url, DESCRIPTOR)
     const theme = context.theme
     const [sessions, updateSessions] = context.storage.store<Record<string, SessionState>>("sessions", { initial: {} })
     // Step costs for the rate window. In memory only, so the rate restarts with the TUI.
@@ -461,6 +496,7 @@ export default Plugin.define({
     }))
 
     return () => {
+      registry.delete(import.meta.url)
       clearInterval(timer)
       offExecution()
       offStarted()
